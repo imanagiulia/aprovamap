@@ -10,7 +10,8 @@ Aplicação web responsiva em **React + TypeScript + Vite + Tailwind CSS + Supab
   - Registro de **baterias de questões com histórico** e gráfico de evolução por subtópico.
   - Faixas automáticas: **Crítico** (`< 50%`), **Básico** (`50% – 69%`), **Bom** (`70% – 84%`) e **Dominado** (`≥ 85%`).
 - **Alertas de Revisão:** destaque automático para conteúdos com baixo desempenho ou sem prática de questões, filtráveis por concurso e com agendamento em 1 clique.
-- **Calendário Interativo (Mensal e Semanal):** clique no dia para agendar matérias/subtópicos, filtre por concurso/matéria, marque sessões concluídas e arraste cartões entre datas (drag-and-drop).
+- **Calendário Interativo (Mensal e Semanal):** clique no dia para agendar matérias/subtópicos, filtre por concurso/matéria, marque sessões concluídas, arraste cartões entre datas (drag-and-drop) e evite sobreposição de horários automaticamente.
+- **Integração com Google Calendar (OAuth 2.0):** visualize seus compromissos pessoais do dia no calendário, receba avisos visuais de coincidência de horário e sincronize suas sessões de estudo automaticamente com sua Google Agenda.
 - **Acesso Protegido:** autenticação com e-mail e senha + Row Level Security (RLS) no Supabase PostgreSQL, além de Modo Local com senha para testes imediatos.
 
 ## Executar localmente

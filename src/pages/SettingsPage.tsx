@@ -1,5 +1,6 @@
 import React, { useRef, useState } from 'react';
 import {
+  CalendarCheck2,
   Check,
   Cloud,
   Copy,
@@ -7,17 +8,21 @@ import {
   Download,
   KeyRound,
   Moon,
+  RefreshCw,
   Sparkles,
   Sun,
   Trash2,
   Upload,
+  UploadCloud,
 } from 'lucide-react';
 import { useStudy } from '../context/StudyContext';
 import { localAuthService } from '../services/dataService';
 import type { AppDataSnapshot } from '../types';
+import { GoogleCalendarModal } from '../components/GoogleCalendarModal';
 
 const ENV_SNIPPET = `VITE_SUPABASE_URL=https://SEU-PROJETO.supabase.co
-VITE_SUPABASE_ANON_KEY=sua-chave-anon-publica`;
+VITE_SUPABASE_ANON_KEY=sua-chave-anon-publica
+VITE_GOOGLE_CLIENT_ID=seu-client-id.apps.googleusercontent.com`;
 
 export const SettingsPage: React.FC = () => {
   const {
@@ -30,6 +35,9 @@ export const SettingsPage: React.FC = () => {
     subtopics,
     batches,
     sessions,
+    googleCalendar,
+    refreshGoogleEvents,
+    syncAllSessionsToGoogle,
     loadSampleData,
     clearAllLocalData,
     importData,
@@ -38,6 +46,7 @@ export const SettingsPage: React.FC = () => {
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const [copiedEnv, setCopiedEnv] = useState(false);
+  const [googleModalOpen, setGoogleModalOpen] = useState(false);
 
   // Local password change state
   const [currentPwd, setCurrentPwd] = useState('');
@@ -191,6 +200,88 @@ export const SettingsPage: React.FC = () => {
         )}
       </div>
 
+      {/* Integração Google Calendar */}
+      <div className="p-5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200/70 dark:border-slate-800/80 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-3">
+            <div className="w-10 h-10 rounded-xl bg-sky-50 text-sky-600 dark:bg-sky-950/60 dark:text-sky-400 flex items-center justify-center">
+              <CalendarCheck2 className="w-5 h-5" />
+            </div>
+            <div>
+              <h3 className="text-base font-bold text-slate-900 dark:text-white">
+                Google Calendar (Sincronização OAuth)
+              </h3>
+              <p className="text-xs text-slate-500 dark:text-slate-400">
+                {googleCalendar.isConnected
+                  ? `Vinculado como ${googleCalendar.email || 'Conta Google'} • Sincronização automática ${
+                      googleCalendar.autoSyncSessions ? 'ativa' : 'pausada'
+                    }`
+                  : googleCalendar.isTokenExpired
+                    ? `Sessão expirada (${googleCalendar.email || 'Conta Google'}) — clique em Configurar para reconectar`
+                    : 'Exiba seus compromissos do dia no calendário e sincronize suas sessões de estudo.'}
+              </p>
+            </div>
+          </div>
+
+          <span
+            className={`px-3 py-1 rounded-full text-xs font-bold border ${
+              googleCalendar.isConnected
+                ? 'bg-emerald-50 text-emerald-700 border-emerald-200 dark:bg-emerald-950/60 dark:text-emerald-300 dark:border-emerald-800'
+                : googleCalendar.isTokenExpired
+                  ? 'bg-amber-50 text-amber-700 border-amber-200 dark:bg-amber-950/60 dark:text-amber-300 dark:border-amber-800'
+                  : 'bg-slate-100 text-slate-600 border-slate-200 dark:bg-slate-800 dark:text-slate-300 dark:border-slate-700'
+            }`}
+          >
+            {googleCalendar.isConnected
+              ? 'Conectado'
+              : googleCalendar.isTokenExpired
+                ? 'Sessão expirada'
+                : 'Desconectado'}
+          </span>
+        </div>
+
+        <div className="flex flex-wrap gap-2.5">
+          <button
+            type="button"
+            onClick={() => setGoogleModalOpen(true)}
+            className="inline-flex items-center gap-2 px-3.5 py-2 rounded-lg bg-brand-600 hover:bg-brand-700 text-white text-xs sm:text-sm font-medium"
+          >
+            <CalendarCheck2 className="w-4 h-4" />
+            {googleCalendar.isConnected
+              ? 'Gerenciar integração'
+              : googleCalendar.isTokenExpired
+                ? 'Reconectar Google Agenda'
+                : 'Vincular Google Agenda'}
+          </button>
+
+          {googleCalendar.isConnected && (
+            <>
+              <button
+                type="button"
+                disabled={googleCalendar.syncing}
+                onClick={() => syncAllSessionsToGoogle()}
+                className="inline-flex items-center gap-2 px-3.5 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-50 dark:hover:bg-slate-700 text-xs sm:text-sm font-medium text-slate-700 dark:text-slate-200 disabled:opacity-60"
+              >
+                <UploadCloud className="w-4 h-4 text-brand-500" />
+                Sincronizar estudos existentes
+              </button>
+
+              <button
+                type="button"
+                disabled={googleCalendar.syncing}
+                onClick={() => refreshGoogleEvents()}
+                className="inline-flex items-center gap-2 px-3.5 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-50 dark:hover:bg-slate-700 text-xs sm:text-sm font-medium text-slate-700 dark:text-slate-200 disabled:opacity-60"
+              >
+                <RefreshCw
+                  className={`w-4 h-4 ${googleCalendar.syncing ? 'animate-spin' : ''}`}
+                />
+                Atualizar compromissos
+              </button>
+            </>
+          )}
+        </div>
+      </div>
+
       {/* Backup & Dados */}
       <div className="p-5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200/70 dark:border-slate-800/80 space-y-4">
         <h3 className="text-sm font-semibold text-slate-900 dark:text-white">
@@ -312,6 +403,11 @@ export const SettingsPage: React.FC = () => {
           </form>
         )}
       </div>
+
+      <GoogleCalendarModal
+        isOpen={googleModalOpen}
+        onClose={() => setGoogleModalOpen(false)}
+      />
     </div>
   );
 };

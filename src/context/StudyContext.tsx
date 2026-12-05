@@ -1,9 +1,19 @@
-import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
+import React, {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
 import type {
   ActiveTab,
   AppDataSnapshot,
   AuthUser,
   Exam,
+  GoogleCalendarEvent,
+  GoogleCalendarState,
   QuestionBatch,
   ReviewAlertItem,
   StudySession,
@@ -11,9 +21,20 @@ import type {
   Subtopic,
 } from '../types';
 import { dataService, isSchemaMissingError, localAuthService } from '../services/dataService';
+import {
+  ENV_GOOGLE_CLIENT_ID,
+  GoogleAuthExpiredError,
+  googleCalendarService,
+} from '../services/googleCalendarService';
 import { isSupabaseConfigured, supabase } from '../services/supabaseClient';
-import { computeReviewAlerts } from '../utils/mastery';
+import { addDaysISO, computeReviewAlerts, formatDateBR, todayISO } from '../utils/mastery';
 import { createSampleData } from '../utils/sampleData';
+import {
+  findConflictingSessions,
+  formatSessionTimeRange,
+  normalizeTimeHHMM,
+  ScheduleConflictError,
+} from '../utils/scheduleConflicts';
 
 interface ToastMessage {
   id: string;
@@ -52,6 +73,20 @@ interface StudyContextValue {
   batches: QuestionBatch[];
   sessions: StudySession[];
   reviewAlerts: ReviewAlertItem[];
+
+  // Google Calendar integration
+  googleCalendar: GoogleCalendarState;
+  googleEvents: GoogleCalendarEvent[];
+  connectGoogleCalendar: (customClientId?: string) => Promise<void>;
+  disconnectGoogleCalendar: () => void;
+  refreshGoogleEvents: (anchorDate?: Date) => Promise<void>;
+  ensureGoogleEventsForDate: (anchorDate: Date) => Promise<void>;
+  syncAllSessionsToGoogle: () => Promise<number>;
+  updateGoogleSettings: (patch: {
+    clientId?: string;
+    autoSyncSessions?: boolean;
+    showExternalEvents?: boolean;
+  }) => void;
 
   toast: ToastMessage | null;
   showToast: (text: string, type?: ToastMessage['type']) => void;
@@ -154,6 +189,9 @@ const StudyContext = createContext<StudyContextValue | null>(null);
 const THEME_KEY = 'aprovamap_theme_v1';
 
 export function formatDatabaseError(err: unknown, fallback: string): string {
+  if (err instanceof ScheduleConflictError) {
+    return err.message;
+  }
   if (err && typeof err === 'object') {
     const code = 'code' in err ? String((err as { code?: unknown }).code ?? '') : '';
     const message = 'message' in err ? String((err as { message?: unknown }).message ?? '') : '';
@@ -189,6 +227,19 @@ export const StudyProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   const [batches, setBatches] = useState<QuestionBatch[]>([]);
   const [sessions, setSessions] = useState<StudySession[]>([]);
 
+  // Google Calendar state
+  const [googleSettings, setGoogleSettings] = useState(() =>
+    googleCalendarService.readSettings()
+  );
+  const [googleTokenState, setGoogleTokenState] = useState(() =>
+    googleCalendarService.readToken()
+  );
+  const [googleEvents, setGoogleEvents] = useState<GoogleCalendarEvent[]>([]);
+  const [googleSyncing, setGoogleSyncing] = useState(false);
+  const [googleLastSyncedAt, setGoogleLastSyncedAt] = useState<string | null>(null);
+  const [googleError, setGoogleError] = useState<string | null>(null);
+  const fetchedWindowsRef = useRef<{ minMs: number; maxMs: number }[]>([]);
+
   const [toast, setToast] = useState<ToastMessage | null>(null);
   const [batchModalSubtopicId, setBatchModalSubtopicId] = useState<string | null>(null);
   const [quickSchedule, setQuickSchedule] = useState<QuickSchedulePayload | null>(null);
@@ -222,10 +273,316 @@ export const StudyProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       setToast({ id, text, type });
       window.setTimeout(() => {
         setToast((curr) => (curr?.id === id ? null : curr));
-      }, 3600);
+      }, 4000);
     },
     []
   );
+
+  const googleCalendar: GoogleCalendarState = useMemo(() => {
+    const now = Date.now();
+    const hasToken = Boolean(googleTokenState?.accessToken);
+    const expired = Boolean(googleTokenState && now >= googleTokenState.expiresAt);
+    return {
+      isConnected: hasToken && !expired,
+      isTokenExpired: hasToken && expired,
+      email: googleTokenState?.email ?? null,
+      clientId: googleSettings.clientId,
+      hasEnvClientId: Boolean(ENV_GOOGLE_CLIENT_ID),
+      autoSyncSessions: googleSettings.autoSyncSessions,
+      showExternalEvents: googleSettings.showExternalEvents,
+      syncing: googleSyncing,
+      lastSyncedAt: googleLastSyncedAt,
+      error: googleError,
+    };
+  }, [googleTokenState, googleSettings, googleSyncing, googleLastSyncedAt, googleError]);
+
+  const handleGoogleAuthExpired = useCallback(() => {
+    const existing = googleCalendarService.readToken();
+    if (existing) {
+      const expiredToken = { ...existing, expiresAt: 0 };
+      setGoogleTokenState(expiredToken);
+    }
+    setGoogleError('A sessão do Google expirou. Clique em Reconectar para continuar sincronizando.');
+  }, []);
+
+  const fetchGoogleWindow = useCallback(
+    async (anchorDate: Date, replaceAll = false) => {
+      const accessToken = googleCalendarService.getValidAccessToken();
+      if (!accessToken) {
+        if (googleCalendarService.readToken()) {
+          handleGoogleAuthExpired();
+        }
+        return;
+      }
+
+      const minDate = new Date(anchorDate);
+      minDate.setDate(minDate.getDate() - 60);
+      minDate.setHours(0, 0, 0, 0);
+
+      const maxDate = new Date(anchorDate);
+      maxDate.setDate(maxDate.getDate() + 120);
+      maxDate.setHours(23, 59, 59, 999);
+
+      setGoogleSyncing(true);
+      setGoogleError(null);
+      try {
+        const fetched = await googleCalendarService.listExternalEvents(
+          accessToken,
+          minDate,
+          maxDate
+        );
+
+        setGoogleEvents((prev) => {
+          if (replaceAll) {
+            return fetched;
+          }
+          const byId = new Map<string, GoogleCalendarEvent>();
+          // Remove eventos antigos dentro da mesma janela para refletir exclusões feitas no Google Calendar
+          for (const ev of prev) {
+            const evStart = new Date(`${ev.startDate}T00:00:00`).getTime();
+            if (evStart < minDate.getTime() || evStart > maxDate.getTime()) {
+              byId.set(ev.id, ev);
+            }
+          }
+          for (const ev of fetched) {
+            byId.set(ev.id, ev);
+          }
+          return Array.from(byId.values());
+        });
+
+        if (replaceAll) {
+          fetchedWindowsRef.current = [
+            { minMs: minDate.getTime(), maxMs: maxDate.getTime() },
+          ];
+        } else {
+          fetchedWindowsRef.current.push({
+            minMs: minDate.getTime(),
+            maxMs: maxDate.getTime(),
+          });
+        }
+        setGoogleLastSyncedAt(new Date().toISOString());
+      } catch (err) {
+        if (err instanceof GoogleAuthExpiredError) {
+          handleGoogleAuthExpired();
+        } else {
+          const msg =
+            err instanceof Error
+              ? err.message
+              : 'Erro ao sincronizar compromissos do Google Calendar.';
+          setGoogleError(msg);
+        }
+      } finally {
+        setGoogleSyncing(false);
+      }
+    },
+    [handleGoogleAuthExpired]
+  );
+
+  const refreshGoogleEvents = useCallback(
+    async (anchorDate: Date = new Date()) => {
+      await fetchGoogleWindow(anchorDate, true);
+    },
+    [fetchGoogleWindow]
+  );
+
+  const ensureGoogleEventsForDate = useCallback(
+    async (anchorDate: Date) => {
+      const accessToken = googleCalendarService.getValidAccessToken();
+      if (!accessToken) return;
+      const targetMs = anchorDate.getTime();
+      const marginMs = 20 * 24 * 60 * 60_000;
+      const covered = fetchedWindowsRef.current.some(
+        (w) => targetMs >= w.minMs + marginMs && targetMs <= w.maxMs - marginMs
+      );
+      if (!covered) {
+        await fetchGoogleWindow(anchorDate, false);
+      }
+    },
+    [fetchGoogleWindow]
+  );
+
+  const updateGoogleSettings = useCallback(
+    (patch: {
+      clientId?: string;
+      autoSyncSessions?: boolean;
+      showExternalEvents?: boolean;
+    }) => {
+      setGoogleSettings((prev) => {
+        const next = {
+          clientId:
+            patch.clientId !== undefined ? patch.clientId.trim() : prev.clientId,
+          autoSyncSessions:
+            patch.autoSyncSessions !== undefined
+              ? patch.autoSyncSessions
+              : prev.autoSyncSessions,
+          showExternalEvents:
+            patch.showExternalEvents !== undefined
+              ? patch.showExternalEvents
+              : prev.showExternalEvents,
+        };
+        googleCalendarService.saveSettings(next);
+        return next;
+      });
+    },
+    []
+  );
+
+  const connectGoogleCalendar = useCallback(
+    async (customClientId?: string) => {
+      const resolvedClientId = (
+        customClientId !== undefined ? customClientId : googleSettings.clientId
+      ).trim();
+
+      if (customClientId !== undefined) {
+        updateGoogleSettings({ clientId: resolvedClientId });
+      }
+
+      setGoogleSyncing(true);
+      setGoogleError(null);
+      try {
+        const wasExpired = Boolean(
+          googleTokenState && Date.now() >= googleTokenState.expiresAt
+        );
+        const token = await googleCalendarService.authenticate(
+          resolvedClientId,
+          wasExpired ? '' : 'select_account'
+        );
+        setGoogleTokenState(token);
+        fetchedWindowsRef.current = [];
+        await fetchGoogleWindow(new Date(), true);
+        showToast(
+          token.email
+            ? `Google Agenda vinculada (${token.email})!`
+            : 'Google Agenda vinculada com sucesso!'
+        );
+      } catch (err) {
+        const msg =
+          err instanceof Error
+            ? err.message
+            : 'Não foi possível conectar ao Google Calendar.';
+        setGoogleError(msg);
+        showToast(msg, 'error');
+        throw err;
+      } finally {
+        setGoogleSyncing(false);
+      }
+    },
+    [googleSettings.clientId, googleTokenState, updateGoogleSettings, fetchGoogleWindow, showToast]
+  );
+
+  const disconnectGoogleCalendar = useCallback(() => {
+    googleCalendarService.clearToken(true);
+    setGoogleTokenState(null);
+    setGoogleEvents([]);
+    fetchedWindowsRef.current = [];
+    setGoogleLastSyncedAt(null);
+    setGoogleError(null);
+    showToast('Google Agenda desconectada.', 'info');
+  }, [showToast]);
+
+  const getSessionMeta = useCallback(
+    (session: Pick<StudySession, 'subject_id' | 'subtopic_id'>) => {
+      const subject = subjects.find((s) => s.id === session.subject_id);
+      const subtopic = session.subtopic_id
+        ? subtopics.find((t) => t.id === session.subtopic_id)
+        : undefined;
+      const exam = subject?.exam_id
+        ? exams.find((e) => e.id === subject.exam_id)
+        : undefined;
+      return { subject, subtopic, exam };
+    },
+    [subjects, subtopics, exams]
+  );
+
+  const pushSessionToGoogleIfEnabled = useCallback(
+    async (session: StudySession) => {
+      if (!googleSettings.autoSyncSessions) return;
+      const accessToken = googleCalendarService.getValidAccessToken();
+      if (!accessToken) return;
+      try {
+        await googleCalendarService.upsertStudySession(
+          accessToken,
+          session,
+          getSessionMeta(session)
+        );
+      } catch (err) {
+        if (err instanceof GoogleAuthExpiredError) {
+          handleGoogleAuthExpired();
+          showToast(
+            'Sessão salva no AprovaMap, mas o login do Google expirou. Reconecte a Google Agenda.',
+            'info'
+          );
+        } else {
+          console.error(err);
+        }
+      }
+    },
+    [googleSettings.autoSyncSessions, getSessionMeta, handleGoogleAuthExpired, showToast]
+  );
+
+  const removeSessionFromGoogleIfEnabled = useCallback(
+    async (sessionId: string) => {
+      if (!googleSettings.autoSyncSessions) return;
+      const accessToken = googleCalendarService.getValidAccessToken();
+      if (!accessToken) return;
+      try {
+        await googleCalendarService.deleteStudySession(accessToken, sessionId);
+      } catch (err) {
+        if (err instanceof GoogleAuthExpiredError) {
+          handleGoogleAuthExpired();
+        } else {
+          console.error(err);
+        }
+      }
+    },
+    [googleSettings.autoSyncSessions, handleGoogleAuthExpired]
+  );
+
+  const syncAllSessionsToGoogle = useCallback(async (): Promise<number> => {
+    const accessToken = googleCalendarService.getValidAccessToken();
+    if (!accessToken) {
+      handleGoogleAuthExpired();
+      throw new Error('Conecte sua conta do Google antes de sincronizar.');
+    }
+
+    const minDateIso = addDaysISO(todayISO(), -7);
+    const toSync = sessions.filter((s) => s.scheduled_date >= minDateIso);
+
+    setGoogleSyncing(true);
+    setGoogleError(null);
+    let count = 0;
+    try {
+      for (const ses of toSync) {
+        await googleCalendarService.upsertStudySession(
+          accessToken,
+          ses,
+          getSessionMeta(ses)
+        );
+        count++;
+      }
+      setGoogleLastSyncedAt(new Date().toISOString());
+      showToast(
+        count > 0
+          ? `${count} ${count === 1 ? 'sessão sincronizada' : 'sessões sincronizadas'} com a Google Agenda!`
+          : 'Nenhuma sessão recente ou futura para sincronizar.',
+        count > 0 ? 'success' : 'info'
+      );
+      return count;
+    } catch (err) {
+      if (err instanceof GoogleAuthExpiredError) {
+        handleGoogleAuthExpired();
+      }
+      const msg =
+        err instanceof Error
+          ? err.message
+          : 'Erro ao sincronizar sessões com a Google Agenda.';
+      setGoogleError(msg);
+      showToast(msg, 'error');
+      throw err;
+    } finally {
+      setGoogleSyncing(false);
+    }
+  }, [sessions, getSessionMeta, handleGoogleAuthExpired, showToast]);
 
   // Inicialização de autenticação
   useEffect(() => {
@@ -310,6 +667,9 @@ export const StudyProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   useEffect(() => {
     if (user) {
       refreshData();
+      if (googleCalendarService.getValidAccessToken()) {
+        fetchGoogleWindow(new Date(), true);
+      }
     } else {
       setExams([]);
       setSubjects([]);
@@ -319,7 +679,7 @@ export const StudyProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       setSelectedExamId('all');
       setSchemaNeedsMigration(false);
     }
-  }, [user, refreshData]);
+  }, [user, refreshData, fetchGoogleWindow]);
 
   // Se o filtro de concurso selecionado deixar de existir, volta para 'all'
   useEffect(() => {
@@ -434,18 +794,27 @@ export const StudyProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         const removedSubtopicIds = new Set(
           subtopics.filter((t) => removedSubjectIds.has(t.subject_id)).map((t) => t.id)
         );
+        const removedSessionIds = sessions
+          .filter((s) => removedSubjectIds.has(s.subject_id))
+          .map((s) => s.id);
+
         setExams((prev) => prev.filter((e) => e.id !== id));
         setSubjects((prev) => prev.filter((s) => s.exam_id !== id));
         setSubtopics((prev) => prev.filter((t) => !removedSubjectIds.has(t.subject_id)));
         setBatches((prev) => prev.filter((b) => !removedSubtopicIds.has(b.subtopic_id)));
         setSessions((prev) => prev.filter((s) => !removedSubjectIds.has(s.subject_id)));
+
+        for (const sesId of removedSessionIds) {
+          void removeSessionFromGoogleIfEnabled(sesId);
+        }
+
         showToast('Concurso excluído.', 'info');
       } catch (err) {
         showToast(formatDatabaseError(err, 'Erro ao excluir concurso.'), 'error');
         throw err;
       }
     },
-    [subjects, subtopics, showToast]
+    [subjects, subtopics, sessions, removeSessionFromGoogleIfEnabled, showToast]
   );
 
   // --- CRUD SUBJECTS ---
@@ -497,17 +866,26 @@ export const StudyProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         const removedSubtopicIds = new Set(
           subtopics.filter((t) => t.subject_id === id).map((t) => t.id)
         );
+        const removedSessionIds = sessions
+          .filter((s) => s.subject_id === id)
+          .map((s) => s.id);
+
         setSubjects((prev) => prev.filter((s) => s.id !== id));
         setSubtopics((prev) => prev.filter((t) => t.subject_id !== id));
         setBatches((prev) => prev.filter((b) => !removedSubtopicIds.has(b.subtopic_id)));
         setSessions((prev) => prev.filter((s) => s.subject_id !== id));
+
+        for (const sesId of removedSessionIds) {
+          void removeSessionFromGoogleIfEnabled(sesId);
+        }
+
         showToast('Matéria excluída.', 'info');
       } catch (err) {
         showToast(formatDatabaseError(err, 'Erro ao excluir matéria.'), 'error');
         throw err;
       }
     },
-    [subtopics, showToast]
+    [subtopics, sessions, removeSessionFromGoogleIfEnabled, showToast]
   );
 
   const createSubtopic = useCallback(
@@ -608,6 +986,7 @@ export const StudyProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     [showToast]
   );
 
+  // --- STUDY SESSIONS (com trava de conflito + sync Google Calendar) ---
   const createSession = useCallback(
     async (
       input: Pick<
@@ -622,19 +1001,50 @@ export const StudyProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         | 'notes'
       >
     ) => {
+      const normTime = normalizeTimeHHMM(input.start_time);
+      if (!normTime) {
+        const err = new ScheduleConflictError(
+          'Informe o horário de início da sessão de estudo.'
+        );
+        showToast(err.message, 'error');
+        throw err;
+      }
+
+      const conflicts = findConflictingSessions(
+        {
+          scheduled_date: input.scheduled_date,
+          start_time: normTime,
+          duration_minutes: input.duration_minutes,
+        },
+        sessions
+      );
+
+      if (conflicts.length > 0) {
+        const first = conflicts[0];
+        const conflictSubject =
+          subjects.find((s) => s.id === first.subject_id)?.name ?? 'Outra atividade';
+        const range = formatSessionTimeRange(first.start_time, first.duration_minutes);
+        const err = new ScheduleConflictError(
+          `Conflito de horário: "${conflictSubject}" já está agendada das ${range} em ${formatDateBR(first.scheduled_date)}.`
+        );
+        showToast(err.message, 'error');
+        throw err;
+      }
+
       try {
         const created = await dataService.createSession(
-          input,
+          { ...input, start_time: normTime },
           user?.mode === 'supabase' ? user.id : undefined
         );
         setSessions((prev) => [...prev, created]);
         showToast('Sessão agendada no calendário!');
+        void pushSessionToGoogleIfEnabled(created);
       } catch (err) {
         showToast(formatDatabaseError(err, 'Erro ao agendar sessão.'), 'error');
         throw err;
       }
     },
-    [user, showToast]
+    [user, sessions, subjects, pushSessionToGoogleIfEnabled, showToast]
   );
 
   const updateSession = useCallback(
@@ -654,15 +1064,66 @@ export const StudyProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         >
       >
     ) => {
+      const existing = sessions.find((s) => s.id === id);
+      const touchesSchedule =
+        patch.scheduled_date !== undefined ||
+        patch.start_time !== undefined ||
+        patch.duration_minutes !== undefined;
+
+      let normalizedPatch = { ...patch };
+
+      if (existing && touchesSchedule) {
+        const nextDate = patch.scheduled_date ?? existing.scheduled_date;
+        const nextTime = normalizeTimeHHMM(
+          patch.start_time !== undefined ? patch.start_time : existing.start_time
+        );
+        const nextDuration = patch.duration_minutes ?? existing.duration_minutes;
+
+        if (!nextTime) {
+          const err = new ScheduleConflictError(
+            'Defina um horário de início na sessão antes de reagendá-la.'
+          );
+          showToast(err.message, 'error');
+          throw err;
+        }
+
+        const conflicts = findConflictingSessions(
+          {
+            id,
+            scheduled_date: nextDate,
+            start_time: nextTime,
+            duration_minutes: nextDuration,
+          },
+          sessions
+        );
+
+        if (conflicts.length > 0) {
+          const first = conflicts[0];
+          const conflictSubject =
+            subjects.find((s) => s.id === first.subject_id)?.name ?? 'Outra atividade';
+          const range = formatSessionTimeRange(first.start_time, first.duration_minutes);
+          const err = new ScheduleConflictError(
+            `Conflito em ${formatDateBR(nextDate)}: "${conflictSubject}" já ocupa ${range}.`
+          );
+          showToast(err.message, 'error');
+          throw err;
+        }
+
+        if (patch.start_time !== undefined) {
+          normalizedPatch = { ...normalizedPatch, start_time: nextTime };
+        }
+      }
+
       try {
-        const updated = await dataService.updateSession(id, patch);
+        const updated = await dataService.updateSession(id, normalizedPatch);
         setSessions((prev) => prev.map((s) => (s.id === id ? updated : s)));
+        void pushSessionToGoogleIfEnabled(updated);
       } catch (err) {
         showToast(formatDatabaseError(err, 'Erro ao atualizar sessão.'), 'error');
         throw err;
       }
     },
-    [showToast]
+    [sessions, subjects, pushSessionToGoogleIfEnabled, showToast]
   );
 
   const deleteSession = useCallback(
@@ -671,12 +1132,13 @@ export const StudyProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         await dataService.deleteSession(id);
         setSessions((prev) => prev.filter((s) => s.id !== id));
         showToast('Sessão removida do calendário.', 'info');
+        void removeSessionFromGoogleIfEnabled(id);
       } catch (err) {
         showToast(formatDatabaseError(err, 'Erro ao remover sessão.'), 'error');
         throw err;
       }
     },
-    [showToast]
+    [removeSessionFromGoogleIfEnabled, showToast]
   );
 
   const loadSampleData = useCallback(async () => {
@@ -758,6 +1220,14 @@ export const StudyProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     batches,
     sessions,
     reviewAlerts,
+    googleCalendar,
+    googleEvents,
+    connectGoogleCalendar,
+    disconnectGoogleCalendar,
+    refreshGoogleEvents,
+    ensureGoogleEventsForDate,
+    syncAllSessionsToGoogle,
+    updateGoogleSettings,
     toast,
     showToast,
     signInSupabase,
