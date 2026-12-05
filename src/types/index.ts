@@ -117,3 +117,32 @@ export interface AuthUser {
   email: string;
   mode: 'supabase' | 'local';
 }
+
+export interface GoogleCalendarEvent {
+  id: string;
+  summary: string;
+  description: string;
+  location: string;
+  htmlLink: string;
+  startDate: string; // YYYY-MM-DD (local)
+  endDate: string; // YYYY-MM-DD (inclusive local)
+  startTime: string; // HH:mm or '' when isAllDay
+  endTime: string; // HH:mm or '' when isAllDay
+  startTimestamp: number | null; // epoch ms for timed events
+  endTimestamp: number | null; // epoch ms for timed events
+  isAllDay: boolean;
+  isBusy: boolean; // false when transparency === 'transparent'
+}
+
+export interface GoogleCalendarState {
+  isConnected: boolean;
+  isTokenExpired: boolean;
+  email: string | null;
+  clientId: string;
+  hasEnvClientId: boolean;
+  autoSyncSessions: boolean;
+  showExternalEvents: boolean;
+  syncing: boolean;
+  lastSyncedAt: string | null;
+  error: string | null;
+}
